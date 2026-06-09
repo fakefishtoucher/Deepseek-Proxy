@@ -1,0 +1,344 @@
+#!/usr/bin/env python3
+"""
+DeepSeek Claude Code 代理管理工具
+用法: deepseek-proxy {start|stop|status|enable|disable|watch|log}
+
+  start   启动代理守护进程
+  stop    停止代理
+  status  检查代理状态
+  enable  将 Claude Code 指向代理
+  disable 将 Claude Code 切回直连
+  watch   启动看门狗（监控代理，掉线自动切直连）
+  log     查看代理日志
+"""
+
+import argparse
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+import urllib.request
+import urllib.error
+from pathlib import Path
+
+PROXY_SCRIPT = Path.home() / "deepseek_proxy.py"
+PID_FILE = Path("/tmp/deepseek_proxy.pid")
+WATCHDOG_PID_FILE = Path("/tmp/deepseek_proxy_watchdog.pid")
+SETTINGS_FILE = Path.home() / ".claude" / "settings.json"
+DIRECT_URL = "https://api.deepseek.com/anthropic"
+WSL_PROXY = "http://172.27.0.1:7891"
+
+# 运行时可覆盖的配置（避免 global 声明冲突）
+_cfg = {"port": 3461}
+
+def _proxy_url():
+    return f"http://127.0.0.1:{_cfg['port']}"
+
+
+def get_proxy_pid():
+    if PID_FILE.exists():
+        try:
+            pid = int(PID_FILE.read_text().strip())
+            os.kill(pid, 0)  # 检查进程是否存在
+            return pid
+        except (ValueError, OSError):
+            PID_FILE.unlink(missing_ok=True)
+    return None
+
+
+def get_watchdog_pid():
+    if WATCHDOG_PID_FILE.exists():
+        try:
+            pid = int(WATCHDOG_PID_FILE.read_text().strip())
+            os.kill(pid, 0)
+            return pid
+        except (ValueError, OSError):
+            WATCHDOG_PID_FILE.unlink(missing_ok=True)
+    return None
+
+
+def proxy_health():
+    """检查代理是否健康。返回 (running, reachable)"""
+    pid = get_proxy_pid()
+    if not pid:
+        return (False, False)
+    try:
+        resp = urllib.request.urlopen(f"{_proxy_url()}/health", timeout=3)
+        return (True, resp.status == 200)
+    except Exception:
+        return (True, False)
+
+
+def read_settings():
+    try:
+        return json.loads(SETTINGS_FILE.read_text()), True
+    except Exception:
+        return {}, False
+
+
+def write_settings(data):
+    SETTINGS_FILE.write_text(json.dumps(data, indent=2, ensure_ascii=False) + '\n')
+
+
+def get_current_base_url():
+    data, ok = read_settings()
+    return data.get("env", {}).get("ANTHROPIC_BASE_URL", "")
+
+
+def set_base_url(url):
+    data, ok = read_settings()
+    if not ok:
+        print("❌ 无法读取 settings.json")
+        return False
+    current = data.get("env", {}).get("ANTHROPIC_BASE_URL", "")
+    if current == url:
+        return True  # 已经是目标值
+    data.setdefault("env", {})["ANTHROPIC_BASE_URL"] = url
+    write_settings(data)
+    return True
+
+
+def cmd_start():
+    """启动代理守护进程"""
+    if get_proxy_pid():
+        print("⚠️  代理已在运行中")
+        return cmd_status()
+
+    env = os.environ.copy()
+    env["https_proxy"] = WSL_PROXY
+    env["http_proxy"] = WSL_PROXY
+
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, str(PROXY_SCRIPT), "--port", str(_cfg["port"])],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        PID_FILE.write_text(str(proc.pid))
+        time.sleep(1.5)
+
+        running, healthy = proxy_health()
+        if running and healthy:
+            print(f'✅ 代理已启动 (PID: {proc.pid}, 端口: {_cfg["port"]})')
+            return True
+        elif running:
+            print(f"⚠️  代理进程存在但 /health 无响应，可能上游不通")
+            return True
+        else:
+            print(f"❌ 代理启动失败")
+            PID_FILE.unlink(missing_ok=True)
+            return False
+    except Exception as e:
+        print(f"❌ 启动失败: {e}")
+        return False
+
+
+def cmd_stop():
+    """停止代理"""
+    pid = get_proxy_pid()
+    if not pid:
+        print("代理未运行")
+        return True
+
+    try:
+        os.kill(pid, signal.SIGTERM)
+        time.sleep(0.5)
+        try:
+            os.kill(pid, 0)
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+        PID_FILE.unlink(missing_ok=True)
+        print(f"✅ 代理已停止 (PID: {pid})")
+        return True
+    except Exception as e:
+        print(f"❌ 停止失败: {e}")
+        return False
+
+
+def cmd_status():
+    """检查代理状态"""
+    pid = get_proxy_pid()
+    running, healthy = proxy_health()
+    current_url = get_current_base_url()
+
+    print(f"代理进程: {'✅ 运行中' if pid else '❌ 未运行'}" + (f" (PID: {pid})" if pid else ""))
+    print(f"健康检查: {'✅ 通过' if healthy else '❌ 失败' if running else '—'}")
+    print(f"BASE_URL:  {'代理模式' if _proxy_url() in current_url else '直连模式'} → {current_url}")
+
+    wd_pid = get_watchdog_pid()
+    print(f"看门狗:   {'✅ 运行中' if wd_pid else '❌ 未运行'}" + (f" (PID: {wd_pid})" if wd_pid else ""))
+
+    return True
+
+
+def cmd_enable():
+    """指向代理"""
+    if not get_proxy_pid():
+        print("⚠️  代理未运行，先执行 deepseek-proxy start")
+        return False
+    if set_base_url(_proxy_url()):
+        print(f"✅ BASE_URL → {_proxy_url()}")
+        return True
+    return False
+
+
+def cmd_disable():
+    """切回直连"""
+    if set_base_url(DIRECT_URL):
+        print(f"✅ BASE_URL → {DIRECT_URL} (直连)")
+        return True
+    return False
+
+
+def cmd_watch():
+    """启动看门狗：监控代理健康，掉线自动切直连，恢复后切回代理"""
+    if get_watchdog_pid():
+        print("⚠️  看门狗已在运行中")
+        return False
+
+    # 启动独立的后台看门狗进程
+    env = os.environ.copy()
+    env["https_proxy"] = WSL_PROXY
+    env["http_proxy"] = WSL_PROXY
+
+    proc = subprocess.Popen(
+        [sys.executable, __file__, "--port", str(_cfg["port"]), "_watchdog_daemon"],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    WATCHDOG_PID_FILE.write_text(str(proc.pid))
+    time.sleep(0.5)
+    if proc.poll() is None:
+        print(f"✅ 看门狗已启动 (PID: {proc.pid})")
+        return True
+    else:
+        print("❌ 看门狗启动失败")
+        WATCHDOG_PID_FILE.unlink(missing_ok=True)
+        return False
+
+
+def _spawn_proxy(port):
+    """启动代理进程，返回 PID 或 None"""
+    env = os.environ.copy()
+    env["https_proxy"] = WSL_PROXY
+    env["http_proxy"] = WSL_PROXY
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, str(PROXY_SCRIPT), "--port", str(port)],
+            env=env,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return proc.pid
+    except Exception:
+        return None
+
+
+def watchdog_loop():
+    """看门狗主循环（在子进程中运行）"""
+    WATCHDOG_PID_FILE.write_text(str(os.getpid()))
+
+    was_healthy = True
+    fail_count = 0
+    recover_count = 0
+    restart_attempts = 0
+    last_restart_time = 0
+
+    while True:
+        try:
+            pid = get_proxy_pid()
+            running, healthy = proxy_health()
+            now = time.time()
+
+            if not running:
+                # 代理进程没了
+                fail_count += 1
+                recover_count = 0
+                if was_healthy and fail_count >= 2:
+                    # 首次检测到掉线 → 切直连 + 立即重启
+                    set_base_url(DIRECT_URL)
+                    was_healthy = False
+                    PID_FILE.unlink(missing_ok=True)
+                    new_pid = _spawn_proxy(_cfg["port"])
+                    if new_pid:
+                        PID_FILE.write_text(str(new_pid))
+                    restart_attempts = 1
+                    last_restart_time = now
+                    time.sleep(3)
+                elif not was_healthy and (now - last_restart_time) > 60:
+                    # 代理持续不存活，每 60 秒重试一次
+                    PID_FILE.unlink(missing_ok=True)
+                    new_pid = _spawn_proxy(_cfg["port"])
+                    if new_pid:
+                        PID_FILE.write_text(str(new_pid))
+                    restart_attempts += 1
+                    last_restart_time = now
+                    time.sleep(3)
+
+            elif not healthy:
+                # 进程在但健康检查失败 → 切直连（上游可能不通）
+                fail_count += 1
+                recover_count = 0
+                if was_healthy and fail_count >= 2:
+                    set_base_url(DIRECT_URL)
+                    was_healthy = False
+            else:
+                # 一切正常
+                fail_count = 0
+                recover_count += 1
+                if not was_healthy and recover_count >= 5:
+                    set_base_url(_proxy_url())
+                    was_healthy = True
+                    restart_attempts = 0
+
+            time.sleep(10)
+
+        except Exception:
+            time.sleep(10)
+
+
+def cmd_log():
+    """查看代理日志"""
+    log_file = Path("/tmp/deepseek_proxy.log")
+    if log_file.exists():
+        print(log_file.read_text())
+    else:
+        print("(无日志)")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="DeepSeek Claude Code 代理管理")
+    parser.add_argument("action", choices=["start", "stop", "status", "enable", "disable", "watch", "log", "_watchdog_daemon"])
+    parser.add_argument("--port", type=int, default=3461, help="代理端口 (默认 3461)")
+    args = parser.parse_args()
+
+    # 覆盖默认端口
+    _cfg["port"] = args.port
+
+    # 内部命令：看门狗守护进程入口
+    if args.action == "_watchdog_daemon":
+        watchdog_loop()
+        return
+
+    actions = {
+        "start": cmd_start,
+        "stop": cmd_stop,
+        "status": cmd_status,
+        "enable": cmd_enable,
+        "disable": cmd_disable,
+        "watch": cmd_watch,
+        "log": cmd_log,
+    }
+    success = actions[args.action]()
+    sys.exit(0 if success else 1)
+
+
+if __name__ == "__main__":
+    main()
